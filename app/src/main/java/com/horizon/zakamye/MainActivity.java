@@ -25,6 +25,15 @@ import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.StatFs;
+import android.app.AlertDialog;
+import android.app.NotificationManager;
+import android.app.TimePickerDialog;
+import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
+import android.widget.ScrollView;
+import android.widget.Toast;
 import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
@@ -91,6 +100,13 @@ public class MainActivity extends Activity {
     private boolean paused = false;
     private boolean gameLoaded = false, updating = false, inGame = false;
     static final String TG_URL = "https://t.me/kyzore";
+    static final int REQ_NOTIF = 21;
+    static final int STATUS_COLOR = 0xFFE6E1E9;
+    static final Locale RU = new Locale("ru", "RU");
+    private LinearLayout mainRow, dlRow, autoOpts;
+    private Button pauseBtn, cancelBtn;
+    private TextView netWifiBtn, netAnyBtn, autoTimeBtn;
+    private volatile boolean dlPaused = false, dlCancelled = false, dlRunning = false;
     private TextView statsView;
     private FrameLayout settingsOverlay;
     private long sessionStart = 0;
@@ -155,7 +171,7 @@ public class MainActivity extends Activity {
         play = pill("ИГРАТЬ", true);
         play.setOnClickListener(v -> startGame());
         check = pill("Проверить версию", false);
-        check.setOnClickListener(v -> checkUpdate());
+        check.setOnClickListener(v -> checkUpdate(true));
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -177,6 +193,28 @@ public class MainActivity extends Activity {
         card.addView(status, lp(0, 16));
         card.addView(bar, lp2(300, 8, 14));
         card.addView(row, lp2(400, 54, 24));
+        mainRow = row;
+
+        // на время загрузки ряд кнопок заменяется на «Отмена / Пауза»
+        cancelBtn = pill("Отмена", false);
+        pauseBtn = pill("Пауза", true);
+        cancelBtn.setOnClickListener(v -> confirmCancel());
+        pauseBtn.setOnClickListener(v -> {
+            if (!dlRunning) return;
+            dlPaused = !dlPaused;
+            pauseBtn.setText(dlPaused ? "Продолжить" : "Пауза");
+        });
+        dlRow = new LinearLayout(this);
+        dlRow.setOrientation(LinearLayout.HORIZONTAL);
+        dlRow.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams dp1 = new LinearLayout.LayoutParams(0, dp(54), 1f);
+        dp1.rightMargin = dp(6);
+        LinearLayout.LayoutParams dp2 = new LinearLayout.LayoutParams(0, dp(54), 1f);
+        dp2.leftMargin = dp(6);
+        dlRow.addView(cancelBtn, dp1);
+        dlRow.addView(pauseBtn, dp2);
+        dlRow.setVisibility(View.GONE);
+        card.addView(dlRow, lp2(400, 54, 24));
         restore = pill("Восстановить", false);
         restore.setTextSize(13);
         restore.setOnClickListener(v -> {
@@ -221,7 +259,8 @@ public class MainActivity extends Activity {
         refreshVersionLabel();
         refreshStats();
 
-        checkUpdate();
+        UpdateReceiver.schedule(this, false);
+        checkUpdate(false);
     }
 
     private int curVersion() { return prefs.getInt("ver", BUNDLED_VERSION); }
@@ -229,25 +268,32 @@ public class MainActivity extends Activity {
 
     private void refreshVersionLabel() { verChip.setText("Версия игры  v" + (hasLocal() ? curVersion() : BUNDLED_VERSION)); }
 
-    private void checkUpdate() {
+    private void checkUpdate(final boolean manual) {
         if (updating) return;
         updating = true;
+        if (manual) prefs.edit().remove("skip_ver").apply();
+        try { ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancel(UpdateReceiver.NOTIF_ID); } catch (Exception ignored) { }
         play.setEnabled(false);
         check.setEnabled(false);
+        status.setTextColor(STATUS_COLOR);
         status.setText("Проверка обновлений…");
         bar.setIndeterminate(true);
+        final boolean[] keepBar = {false};
         new Thread(() -> {
             try {
                 String json = httpString(UPDATE_BASE + "version.json?t=" + System.currentTimeMillis());
-                int remote; boolean zipMode = false;
-                try { JSONObject vj = new JSONObject(json.trim()); remote = vj.getInt("version"); zipMode = vj.optBoolean("zip", false); }
-                catch (Exception pe) { remote = Integer.parseInt(json.replaceAll("[^0-9]", "")); }
-                prefs.edit().putBoolean("zipmode", zipMode).apply();
-                final int rem = remote;
+                final VersionInfo vi = VersionInfo.parse(json);
+                prefs.edit().putBoolean("zipmode", vi.zip).apply();
+                final int rem = vi.version;
                 int have = hasLocal() ? curVersion() : BUNDLED_VERSION;
                 if (rem > have) {
-                    if (zipMode) {
-                        installZip(rem);
+                    if (vi.zip) {
+                        if (!manual && prefs.getInt("skip_ver", 0) == rem) {
+                            keepBar[0] = true;
+                            ui.post(() -> status.setText("Доступна " + vi.headline() + " — нажмите «Проверить версию»"));
+                        } else {
+                            installZip(vi);
+                        }
                     } else {
                         ui.post(() -> { status.setText("Скачивание обновления v" + rem + "…"); bar.setIndeterminate(false); bar.setProgress(0); });
                         File tmp = new File(gameDir, "index.tmp");
@@ -261,13 +307,43 @@ public class MainActivity extends Activity {
                 } else {
                     ui.post(() -> status.setText("У вас последняя версия ✓"));
                 }
+            } catch (CancelledException e) {
+                keepBar[0] = true;
+                ui.post(() -> { bar.setProgress(0); status.setText("Загрузка отменена. «Проверить версию» — начать заново"); });
+            } catch (NoSpaceException e) {
+                keepBar[0] = true;
+                final String m = e.getMessage();
+                ui.post(() -> { bar.setProgress(0); status.setTextColor(0xFFFFB4AB); status.setText(m); });
+            } catch (ResumableFail e) {
+                keepBar[0] = true;
+                final String m = e.getMessage();
+                ui.post(() -> status.setText(m));
             } catch (Exception e) {
                 ui.post(() -> status.setText("Нет связи с сервером обновлений — запуск сохранённой версии"));
             }
-            ui.post(() -> { updating = false; bar.setIndeterminate(false); bar.setProgress(100); play.setEnabled(true); refreshVersionLabel(); });
+            ui.post(() -> {
+                updating = false; showDownloadControls(false); bar.setIndeterminate(false);
+                if (!keepBar[0]) bar.setProgress(100);
+                play.setEnabled(true); refreshVersionLabel();
+            });
             if (!prefs.getBoolean("zipmode", false)) syncMusic();
             ui.post(() -> check.setEnabled(true));
         }).start();
+    }
+
+    private void showDownloadControls(boolean show) {
+        mainRow.setVisibility(show ? View.GONE : View.VISIBLE);
+        dlRow.setVisibility(show ? View.VISIBLE : View.GONE);
+    }
+
+    private void confirmCancel() {
+        if (!dlRunning) return;
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Отменить загрузку?")
+                .setMessage("Скачанная часть будет удалена, в следующий раз загрузка начнётся заново. Чтобы продолжить позже, нажмите «Пауза».")
+                .setPositiveButton("Отменить загрузку", (d, w) -> { dlCancelled = true; status.setText("Отмена…"); })
+                .setNegativeButton("Продолжить", null)
+                .show();
     }
 
     /** Скачивает музыку из game/music репозитория в память приложения (только недостающие файлы). Вызывать из фонового потока. */
@@ -316,27 +392,79 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Скачивает game.zip из последнего Release, распаковывает и заменяет папку игры. Вызывать из фонового потока. */
-    private void installZip(final int remote) throws IOException {
-        File zip = new File(getFilesDir(), "game_update.zip");
-        ui.post(() -> { status.setText("Скачивание игры v" + remote + "…"); bar.setIndeterminate(false); bar.setProgress(0); });
-        download(ZIP_URL, zip);
+    private static class CancelledException extends IOException { CancelledException() { super("cancelled"); } }
+    private static class NoSpaceException extends IOException { NoSpaceException(String m) { super(m); } }
+    private static class ResumableFail extends IOException { ResumableFail(String m) { super(m); } }
+
+    /** Скачивает game.zip из последнего Release с докачкой, проверяет место, распаковывает и заменяет папку игры. Вызывать из фонового потока. */
+    private void installZip(final VersionInfo vi) throws IOException {
+        final int remote = vi.version;
+        new File(getFilesDir(), "game_update.zip").delete();
+        final File part = new File(getFilesDir(), "game_update.part");
+        if (prefs.getInt("dl_ver", 0) != remote) {
+            part.delete();
+            prefs.edit().putInt("dl_ver", remote).remove("dl_valid").apply();
+        }
+        ui.post(() -> { status.setText("Подготовка загрузки v" + remote + "…"); bar.setIndeterminate(true); });
+
+        // пробный запрос: узнаём размер файла и «отпечаток» (ETag), чтобы докачка не склеила части разных версий
+        long total; String valid;
+        HttpURLConnection pc = open(ZIP_URL);
+        try {
+            pc.setRequestProperty("Range", "bytes=0-0");
+            int code = pc.getResponseCode();
+            if (code != 200 && code != 206) throw new IOException("HTTP " + code);
+            total = totalFrom(pc, code);
+            valid = validatorOf(pc);
+        } finally { pc.disconnect(); }
+        if (total <= 0) total = vi.size;
+        String saved = prefs.getString("dl_valid", null);
+        if (part.exists() && saved != null && valid != null && !saved.equals(valid)) part.delete();
+        if (valid != null) prefs.edit().putString("dl_valid", valid).apply();
+        if (total > 0 && part.length() > total) part.delete();
+
+        // место: докачать остаток + распаковать (+ запас 50 МБ)
+        if (total > 0) {
+            long remaining = Math.max(0, total - part.length());
+            long unpacked = vi.unpacked > 0 ? vi.unpacked : (long) (total * 1.15);
+            long need = remaining + unpacked + 50L * 1048576L;
+            long free = new StatFs(getFilesDir().getPath()).getAvailableBytes();
+            if (free < need) throw new NoSpaceException("Недостаточно места: нужно " + fmtMb(need) + ", свободно " + fmtMb(free));
+        }
+
+        try {
+            downloadZip(part, total, valid);
+        } catch (CancelledException ce) {
+            part.delete();
+            prefs.edit().remove("dl_valid").remove("dl_ver").putInt("skip_ver", remote).apply();
+            throw ce;
+        }
+
         ui.post(() -> { status.setText("Распаковка…"); bar.setIndeterminate(true); });
         File tmpDir = new File(getFilesDir(), "game_tmp");
         deleteRec(tmpDir);
         tmpDir.mkdirs();
-        String base = tmpDir.getCanonicalPath() + File.separator;
-        try (ZipInputStream zin = new ZipInputStream(new BufferedInputStream(new FileInputStream(zip), 65536))) {
-            ZipEntry e; byte[] buf = new byte[65536];
-            while ((e = zin.getNextEntry()) != null) {
-                File out = new File(tmpDir, e.getName());
-                if (!out.getCanonicalPath().startsWith(base)) continue;
-                if (e.isDirectory()) { out.mkdirs(); continue; }
-                out.getParentFile().mkdirs();
-                try (FileOutputStream fo = new FileOutputStream(out)) { int n; while ((n = zin.read(buf)) > 0) fo.write(buf, 0, n); }
+        try {
+            String base = tmpDir.getCanonicalPath() + File.separator;
+            try (ZipInputStream zin = new ZipInputStream(new BufferedInputStream(new FileInputStream(part), 65536))) {
+                ZipEntry e; byte[] buf = new byte[65536];
+                while ((e = zin.getNextEntry()) != null) {
+                    File out = new File(tmpDir, e.getName());
+                    if (!out.getCanonicalPath().startsWith(base)) continue;
+                    if (e.isDirectory()) { out.mkdirs(); continue; }
+                    out.getParentFile().mkdirs();
+                    try (FileOutputStream fo = new FileOutputStream(out)) { int n; while ((n = zin.read(buf)) > 0) fo.write(buf, 0, n); }
+                }
             }
+        } catch (IOException | RuntimeException ex) {
+            // архив повреждён — сбрасываем докачку, чтобы следующая попытка скачала файл заново
+            part.delete();
+            prefs.edit().remove("dl_valid").remove("dl_ver").apply();
+            deleteRec(tmpDir);
+            throw ex;
         }
-        zip.delete();
+        part.delete();
+        prefs.edit().remove("dl_valid").remove("dl_ver").remove("skip_ver").apply();
         File root = tmpDir;
         if (!new File(root, "index.html").exists()) {
             File[] kids = tmpDir.listFiles();
@@ -349,6 +477,168 @@ public class MainActivity extends Activity {
         gameDir.mkdirs(); musicDir.mkdirs();
         prefs.edit().putInt("ver", remote).apply();
         ui.post(() -> { gameLoaded = false; status.setText("Обновлено до v" + remote + " ✓"); });
+    }
+
+    /** Загрузка с докачкой (HTTP Range), паузой, отменой и автоповтором при обрыве связи. */
+    private void downloadZip(final File part, long total, final String valid) throws IOException {
+        dlCancelled = false; dlPaused = false; dlRunning = true;
+        final int p0 = pctOf(part.length(), total);
+        ui.post(() -> { pauseBtn.setText("Пауза"); showDownloadControls(true); bar.setIndeterminate(false); bar.setProgress(p0); });
+        int fails = 0;
+        long offlineSince = 0;
+        boolean done = false, pausedShown = false;
+        double ema = 0;
+        try {
+            while (!done) {
+                if (dlCancelled) throw new CancelledException();
+                long off = part.length();
+                if (total > 0 && off == total) break;
+                if (dlPaused) {
+                    if (!pausedShown) {
+                        pausedShown = true;
+                        final int pp = pctOf(off, total);
+                        final String m = "Пауза · " + pp + "%" + (total > 0 ? " (" + fmtMb(off) + " из " + fmtMb(total) + ")" : "");
+                        ui.post(() -> { status.setText(m); bar.setProgress(pp); });
+                    }
+                    sleepMs(200);
+                    continue;
+                }
+                pausedShown = false;
+                if (!isOnline()) {
+                    long now = SystemClock.elapsedRealtime();
+                    if (offlineSince == 0) offlineSince = now;
+                    if (now - offlineSince > 600000) throw new ResumableFail(interruptedMsg(off, total));
+                    final String m = "Нет сети — ждём подключения · " + pctOf(off, total) + "%";
+                    ui.post(() -> status.setText(m));
+                    sleepMs(1000);
+                    continue;
+                }
+                offlineSince = 0;
+                HttpURLConnection c = null;
+                try {
+                    c = open(ZIP_URL);
+                    c.setReadTimeout(15000);
+                    if (off > 0) {
+                        c.setRequestProperty("Range", "bytes=" + off + "-");
+                        if (valid != null) c.setRequestProperty("If-Range", valid);
+                    }
+                    int code = c.getResponseCode();
+                    boolean append = false;
+                    if (code == 206) {
+                        append = true;
+                        long t = totalFrom(c, 206);
+                        if (t > 0) total = t;
+                    } else if (code == 200) {
+                        off = 0; // сервер отдаёт файл с начала (файл изменился или Range не поддерживается)
+                        long cl = c.getContentLengthLong();
+                        if (cl > 0) total = cl;
+                    } else if (code == 416) {
+                        part.delete();
+                        throw new IOException("HTTP 416");
+                    } else {
+                        throw new IOException("HTTP " + code);
+                    }
+                    final long startOff = off;
+                    long got = off, lastB = off, lastT = SystemClock.elapsedRealtime();
+                    try (InputStream in = c.getInputStream(); FileOutputStream o = new FileOutputStream(part, append)) {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while (!dlCancelled && !dlPaused) {
+                            n = in.read(buf);
+                            if (n < 0) { done = true; break; }
+                            o.write(buf, 0, n);
+                            got += n;
+                            long now = SystemClock.elapsedRealtime();
+                            if (now - lastT >= 500) {
+                                double inst = (got - lastB) * 1000.0 / (now - lastT);
+                                ema = ema == 0 ? inst : ema * 0.7 + inst * 0.3;
+                                lastT = now; lastB = got;
+                                final int pct = pctOf(got, total);
+                                final String line = progressLine(got, total, ema);
+                                ui.post(() -> { bar.setProgress(pct); status.setText(line); });
+                            }
+                        }
+                    }
+                    if (got > startOff) fails = 0;
+                    if (done && total > 0 && part.length() != total) { done = false; throw new IOException("incomplete"); }
+                } catch (IOException e) {
+                    if (dlCancelled) throw new CancelledException();
+                    if (dlPaused) continue;
+                    if (++fails > 8) throw new ResumableFail(interruptedMsg(part.length(), total));
+                    ema = 0;
+                    for (int i = Math.min(15, 2 * fails); i > 0 && !dlCancelled && !dlPaused; i--) {
+                        final String m = "Связь потеряна · повтор через " + i + " с · " + pctOf(part.length(), total) + "%";
+                        ui.post(() -> status.setText(m));
+                        sleepMs(1000);
+                    }
+                } finally {
+                    if (c != null) c.disconnect();
+                }
+            }
+        } finally {
+            dlRunning = false;
+            ui.post(() -> showDownloadControls(false));
+        }
+    }
+
+    private String interruptedMsg(long got, long total) {
+        return "Загрузка прервана на " + pctOf(got, total) + "% — нажмите «Проверить версию», докачаю с этого места";
+    }
+
+    private static long totalFrom(HttpURLConnection c, int code) {
+        if (code == 206) {
+            String cr = c.getHeaderField("Content-Range"); // bytes 0-0/576000000
+            if (cr != null && cr.contains("/")) {
+                try { return Long.parseLong(cr.substring(cr.lastIndexOf('/') + 1).trim()); } catch (NumberFormatException ignored) { }
+            }
+            return -1;
+        }
+        return c.getContentLengthLong();
+    }
+
+    private static String validatorOf(HttpURLConnection c) {
+        String et = c.getHeaderField("ETag");
+        if (et != null && !et.startsWith("W/")) return et;
+        return c.getHeaderField("Last-Modified");
+    }
+
+    private boolean isOnline() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            NetworkCapabilities nc = cm.getNetworkCapabilities(cm.getActiveNetwork());
+            return nc != null && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (Exception e) { return true; }
+    }
+
+    private static void sleepMs(long ms) { try { Thread.sleep(ms); } catch (InterruptedException ignored) { } }
+
+    private static int pctOf(long a, long t) { return t > 0 ? (int) Math.min(100, a * 100 / t) : 0; }
+
+    private String progressLine(long got, long total, double speed) {
+        StringBuilder sb = new StringBuilder();
+        if (total > 0) sb.append(pctOf(got, total)).append("%"); else sb.append(fmtMb(got));
+        sb.append(" · ").append(speed > 0 ? fmtSpeed(speed) : "…");
+        if (total > 0 && speed > 0) sb.append(" · осталось ~").append(fmtEta((total - got) / speed));
+        return sb.toString();
+    }
+
+    private static String fmtMb(long b) {
+        double mb = b / 1048576.0;
+        if (mb >= 1024) return String.format(RU, "%.1f ГБ", mb / 1024.0);
+        return String.format(RU, "%d МБ", Math.round(mb));
+    }
+
+    private static String fmtSpeed(double bps) {
+        double mb = bps / 1048576.0;
+        return mb >= 1 ? String.format(RU, "%.1f МБ/с", mb) : String.format(RU, "%d КБ/с", Math.round(bps / 1024.0));
+    }
+
+    private static String fmtEta(double sec) {
+        long s = Math.round(sec);
+        if (s < 60) return Math.max(1, s) + " сек";
+        long m = (s + 30) / 60;
+        if (m < 60) return m + " мин";
+        return (m / 60) + " ч " + (m % 60) + " мин";
     }
 
     private void deleteRec(File f) {
@@ -632,12 +922,91 @@ public class MainActivity extends Activity {
     }
 
     // ---------- настройки ----------
+    private void styleSwitch(Switch sw) {
+        int[][] st = {{android.R.attr.state_checked}, {}};
+        sw.setThumbTintList(new ColorStateList(st, new int[]{cPrimary, 0xFFB8C2BA}));
+        sw.setTrackTintList(new ColorStateList(st, new int[]{alpha(cPrimary, 0x80), alpha(Color.WHITE, 0x40)}));
+    }
+
+    private LinearLayout settingRow(String title, String sub, Switch sw) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        TextView l1 = text(title, 16, Color.WHITE, true);
+        l1.setGravity(Gravity.START);
+        TextView l2 = text(sub, 12, 0xFFB5BDB7, false);
+        l2.setGravity(Gravity.START);
+        labels.addView(l1);
+        labels.addView(l2);
+        row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1f));
+        row.addView(sw);
+        return row;
+    }
+
+    private LinearLayout.LayoutParams rowLp(int topDp) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+        p.topMargin = dp(topDp);
+        return p;
+    }
+
+    private TextView segBtn(String t) {
+        TextView v = text(t, 13, Color.WHITE, true);
+        v.setClickable(true);
+        return v;
+    }
+
+    private void styleSeg(TextView v, boolean selected) {
+        if (selected) {
+            GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{cPrimary, mix(cPrimary, cTertiary)});
+            g.setCornerRadius(dp(20));
+            v.setBackground(g);
+            v.setTextColor(0xFF00390A);
+        } else {
+            v.setBackground(glass(dp(20), 0x30, 0x10, 0x66));
+            v.setTextColor(Color.WHITE);
+        }
+    }
+
+    private String autoTimeLabel() { return String.format(Locale.US, "%02d:%02d", prefs.getInt("auto_h", 3), prefs.getInt("auto_m", 0)); }
+
+    private void refreshAutoUi() {
+        autoOpts.setVisibility(prefs.getBoolean("auto_on", false) ? View.VISIBLE : View.GONE);
+        boolean wifi = prefs.getBoolean("auto_wifi", true);
+        styleSeg(netWifiBtn, wifi);
+        styleSeg(netAnyBtn, !wifi);
+        autoTimeBtn.setText(autoTimeLabel());
+        styleSeg(autoTimeBtn, false);
+        autoTimeBtn.setTextColor(cPrimary);
+    }
+
+    private void pickTime() {
+        haptic();
+        new TimePickerDialog(this, android.R.style.Theme_DeviceDefault_Dialog_Alert, (view, h, m) -> {
+            prefs.edit().putInt("auto_h", h).putInt("auto_m", m).apply();
+            refreshAutoUi();
+            UpdateReceiver.schedule(this, false);
+        }, prefs.getInt("auto_h", 3), prefs.getInt("auto_m", 0), true).show();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
+        super.onRequestPermissionsResult(req, perms, res);
+        if (req == REQ_NOTIF && res.length > 0 && res[0] != PackageManager.PERMISSION_GRANTED)
+            Toast.makeText(this, "Без разрешения на уведомления сообщение о новой версии не придёт", Toast.LENGTH_LONG).show();
+    }
+
     private void buildSettings(FrameLayout parent) {
         settingsOverlay = new FrameLayout(this);
         settingsOverlay.setBackgroundColor(alpha(cBg, 0xCC));
         settingsOverlay.setVisibility(View.GONE);
         settingsOverlay.setClickable(true);
         settingsOverlay.setOnClickListener(v -> closeSettings());
+
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
 
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
@@ -653,28 +1022,66 @@ public class MainActivity extends Activity {
         t.setGravity(Gravity.START);
         c.addView(t);
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout labels = new LinearLayout(this);
-        labels.setOrientation(LinearLayout.VERTICAL);
-        TextView l1 = text("Вибрация", 16, Color.WHITE, true);
-        l1.setGravity(Gravity.START);
-        TextView l2 = text("Отклик при нажатии кнопок", 12, 0xFFB5BDB7, false);
-        l2.setGravity(Gravity.START);
-        labels.addView(l1);
-        labels.addView(l2);
-        Switch sw = new Switch(this);
-        sw.setChecked(prefs.getBoolean("haptic", true));
-        int[][] st = {{android.R.attr.state_checked}, {}};
-        sw.setThumbTintList(new ColorStateList(st, new int[]{cPrimary, 0xFFB8C2BA}));
-        sw.setTrackTintList(new ColorStateList(st, new int[]{alpha(cPrimary, 0x80), alpha(Color.WHITE, 0x40)}));
-        sw.setOnCheckedChangeListener((b, on) -> { prefs.edit().putBoolean("haptic", on).apply(); haptic(); });
-        row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1f));
-        row.addView(sw);
-        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1, -2);
-        rowLp.topMargin = dp(18);
-        c.addView(row, rowLp);
+        // вибрация
+        Switch swH = new Switch(this);
+        styleSwitch(swH);
+        swH.setChecked(prefs.getBoolean("haptic", true));
+        swH.setOnCheckedChangeListener((b, on) -> { prefs.edit().putBoolean("haptic", on).apply(); haptic(); });
+        c.addView(settingRow("Вибрация", "Отклик при нажатии кнопок", swH), rowLp(18));
+
+        View div = new View(this);
+        div.setBackgroundColor(alpha(Color.WHITE, 0x22));
+        LinearLayout.LayoutParams dvp = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
+        dvp.topMargin = dp(16);
+        c.addView(div, dvp);
+
+        // автопроверка
+        Switch swA = new Switch(this);
+        styleSwitch(swA);
+        swA.setChecked(prefs.getBoolean("auto_on", false));
+        c.addView(settingRow("Автопроверка раз в сутки", "Пришлём уведомление о новой версии", swA), rowLp(16));
+
+        autoOpts = new LinearLayout(this);
+        autoOpts.setOrientation(LinearLayout.VERTICAL);
+        TextView nl = text("Сеть для проверки", 13, 0xFFB5BDB7, false);
+        nl.setGravity(Gravity.START);
+        autoOpts.addView(nl, rowLp(14));
+        LinearLayout seg = new LinearLayout(this);
+        seg.setOrientation(LinearLayout.HORIZONTAL);
+        netWifiBtn = segBtn("Только Wi-Fi");
+        netAnyBtn = segBtn("Любая сеть");
+        netWifiBtn.setOnClickListener(v -> { haptic(); prefs.edit().putBoolean("auto_wifi", true).apply(); refreshAutoUi(); });
+        netAnyBtn.setOnClickListener(v -> { haptic(); prefs.edit().putBoolean("auto_wifi", false).apply(); refreshAutoUi(); });
+        LinearLayout.LayoutParams s1 = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        s1.rightMargin = dp(6);
+        LinearLayout.LayoutParams s2 = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        s2.leftMargin = dp(6);
+        seg.addView(netWifiBtn, s1);
+        seg.addView(netAnyBtn, s2);
+        autoOpts.addView(seg, rowLp(6));
+
+        LinearLayout tr = new LinearLayout(this);
+        tr.setOrientation(LinearLayout.HORIZONTAL);
+        tr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView tl = text("Время проверки", 14, Color.WHITE, false);
+        tl.setGravity(Gravity.START);
+        autoTimeBtn = (TextView) segBtn("");
+        autoTimeBtn.setTextSize(15);
+        autoTimeBtn.setOnClickListener(v -> pickTime());
+        tr.addView(tl, new LinearLayout.LayoutParams(0, -2, 1f));
+        tr.addView(autoTimeBtn, new LinearLayout.LayoutParams(dp(96), dp(40)));
+        autoOpts.addView(tr, rowLp(14));
+        c.addView(autoOpts, new LinearLayout.LayoutParams(-1, -2));
+        refreshAutoUi();
+
+        swA.setOnCheckedChangeListener((b, on) -> {
+            prefs.edit().putBoolean("auto_on", on).apply();
+            haptic();
+            refreshAutoUi();
+            if (on && Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED)
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIF);
+            UpdateReceiver.schedule(this, false);
+        });
 
         Button done = pill("Готово", true);
         done.setOnClickListener(v -> closeSettings());
@@ -682,7 +1089,10 @@ public class MainActivity extends Activity {
         doneLp.topMargin = dp(20);
         c.addView(done, doneLp);
 
-        settingsOverlay.addView(c, new FrameLayout.LayoutParams(dp(360), -2, Gravity.CENTER));
+        sv.addView(c);
+        FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(dp(380), -2, Gravity.CENTER);
+        fp.topMargin = dp(12); fp.bottomMargin = dp(12);
+        settingsOverlay.addView(sv, fp);
         parent.addView(settingsOverlay, new FrameLayout.LayoutParams(-1, -1));
     }
 
